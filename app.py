@@ -398,26 +398,91 @@ def draw_chart(quiz, marker="Signal Bar ⬆"):
     )
 
 
-def _decision_checks(df):
-    """Evaluate the objective SOP conditions at the current decision bar."""
-    if len(df) < 6:
-        return {"trend": False, "pullback": False, "signal": False, "risk": False}
-    current = df.iloc[-1]
-    trend = bool(
-        current["Close"] > current["EMA20"] > current["EMA50"]
-        and current["EMA20"] > df.iloc[-6]["EMA20"]
-    )
-    ema20 = float(current["EMA20"])
-    pullback = bool(
-        ema20 > 0
-        and abs(float(current["Low"]) - ema20) / ema20 <= 0.02
-        and float(current["Close"]) / ema20 <= 1.03
-    )
-    signal = detect_pattern(df, len(df) - 1) in {
-        "鎚子線 (Hammer / Pin Bar)", "看漲吞噬 (Bullish Engulfing)"
+def _decision_pattern_class(pattern):
+    """Classify the existing candle labels by their directional character."""
+    bullish = {
+        "鎚子線 (Hammer / Pin Bar)", "看漲吞噬 (Bullish Engulfing)",
+        "刺透型態 (Piercing Line)", "早晨之星 (Morning Star)",
+        "看漲孕線 (Bullish Harami)", "倒鎚子線 (Inverted Hammer)",
     }
-    risk = bool(float(current["High"]) > float(current["Low"]))
-    return {"trend": trend, "pullback": pullback, "signal": signal, "risk": risk}
+    bearish = {
+        "流星線 (Shooting Star)", "看跌吞噬 (Bearish Engulfing)",
+        "烏雲罩頂 (Dark Cloud Cover)", "黃昏之星 (Evening Star)",
+        "看跌孕線 (Bearish Harami)", "上吊線 (Hanging Man)",
+    }
+    neutral = {
+        "十字星 (Doji)", "大陽線 (Long Bullish)", "大陰線 (Long Bearish)",
+    }
+    if pattern in bullish:
+        return "偏多"
+    if pattern in bearish:
+        return "偏空"
+    if pattern in neutral:
+        return "中性／力道"
+    return "普通／無明確方向"
+
+
+def _decision_checks(df):
+    """Evaluate parallel long and short SOPs using trends, locations and patterns."""
+    empty = {
+        "buy": {"trend": False, "location": False, "signal": False, "risk": False},
+        "short": {"trend": False, "location": False, "signal": False, "risk": False},
+        "pattern": None,
+        "pattern_class": "普通／無明確方向",
+    }
+    if len(df) < 6:
+        return empty
+    current = df.iloc[-1]
+    close = float(current["Close"])
+    high = float(current["High"])
+    low = float(current["Low"])
+    ema20 = float(current["EMA20"])
+    ema50 = float(current["EMA50"])
+    prior_ema20 = float(df.iloc[-6]["EMA20"])
+    pattern = detect_pattern(df, len(df) - 1)
+    pattern_class = _decision_pattern_class(pattern)
+
+    buy_trend = close > ema20 > ema50 and ema20 > prior_ema20
+    buy_location = bool(
+        ema20 > 0 and abs(low - ema20) / ema20 <= 0.02
+        and close / ema20 <= 1.03
+    )
+    short_trend = close < ema20 < ema50 and ema20 < prior_ema20
+    # Require a rally into falling EMA resistance without an extended breakdown.
+    resistance = [level for level in (ema20, ema50) if level > 0 and abs(high - level) / level <= 0.02]
+    short_location = bool(
+        resistance and close <= max(resistance) * 1.01
+        and close / ema20 >= 0.97 if ema20 > 0 else False
+    )
+
+    buy_signals = {
+        "鎚子線 (Hammer / Pin Bar)", "看漲吞噬 (Bullish Engulfing)",
+        "刺透型態 (Piercing Line)", "早晨之星 (Morning Star)",
+        "看漲孕線 (Bullish Harami)", "倒鎚子線 (Inverted Hammer)",
+    }
+    short_signals = {
+        "流星線 (Shooting Star)", "看跌吞噬 (Bearish Engulfing)",
+        "烏雲罩頂 (Dark Cloud Cover)", "黃昏之星 (Evening Star)",
+        "看跌孕線 (Bearish Harami)", "上吊線 (Hanging Man)",
+    }
+    # Long/short force candles are usable only with matching trend and location.
+    if pattern == "大陽線 (Long Bullish)" and buy_trend and buy_location:
+        buy_signals.add(pattern)
+    if pattern == "大陰線 (Long Bearish)" and short_trend and short_location:
+        short_signals.add(pattern)
+    risk = bool(high > low and np.isfinite([high, low, close]).all())
+    return {
+        "buy": {
+            "trend": bool(buy_trend), "location": bool(buy_location),
+            "signal": pattern in buy_signals, "risk": risk,
+        },
+        "short": {
+            "trend": bool(short_trend), "location": bool(short_location),
+            "signal": pattern in short_signals, "risk": risk,
+        },
+        "pattern": pattern,
+        "pattern_class": pattern_class,
+    }
 
 
 def _decision_signal_explanation(df):
@@ -467,121 +532,156 @@ def _decision_signal_explanation(df):
 
 
 def generate_decision_quiz():
-    """Generate balanced BUY/PASS setups with bounded historical searches."""
+    """Select a balanced target and find a real matching three-way setup."""
     eligible = {
         ticker: df for ticker, df in load_data().items()
         if len(df) >= WINDOW_SIZE + 15
     }
     if not eligible:
         return None
-
-    target_type = random.choice(("BUY_SETUP", "PASS_SETUP"))
+    target_type = random.choice(("BUY_SETUP", "SHORT_SETUP", "PASS_SETUP"))
     tickers = list(eligible)
     random.shuffle(tickers)
     candidate = None
 
-    # Sampling is bounded per ticker and across all symbols. A candidate must
-    # match the selected lesson type, so PASS questions cannot accidentally
-    # teach users to skip a complete SOP setup.
+    def matches(checks):
+        buy_ok = all(checks["buy"].values())
+        short_ok = all(checks["short"].values())
+        if target_type == "BUY_SETUP":
+            return buy_ok
+        if target_type == "SHORT_SETUP":
+            return short_ok
+        return not buy_ok and not short_ok
+
     for ticker in tickers:
         df = eligible[ticker]
-        for _ in range(min(MAX_DECISION_ATTEMPTS_PER_TICKER, len(df) - WINDOW_SIZE - 14)):
+        attempts = min(MAX_DECISION_ATTEMPTS_PER_TICKER, len(df) - WINDOW_SIZE - 14)
+        for _ in range(attempts):
             idx = random.randrange(WINDOW_SIZE - 1, len(df) - 15)
             window = df.iloc[idx - WINDOW_SIZE + 1:idx + 1].copy()
             checks = _decision_checks(window)
-            sop_ok = all(checks.values())
-            if (target_type == "BUY_SETUP" and sop_ok) or (
-                target_type == "PASS_SETUP" and not sop_ok
-            ):
+            if matches(checks):
                 candidate = (ticker, df, idx, window, checks)
                 break
         if candidate is not None:
             break
 
-    # If random sampling misses a rare class, make one bounded pass over the
-    # history (at most 5 years x 3 symbols) before choosing a safe fallback.
+    # A single bounded chronological fallback scan prevents unbounded retries.
     if candidate is None:
-        fallback_candidates = []
+        fallback = []
         for ticker in tickers:
             df = eligible[ticker]
             for idx in range(WINDOW_SIZE - 1, len(df) - 15):
                 window = df.iloc[idx - WINDOW_SIZE + 1:idx + 1]
                 checks = _decision_checks(window)
-                sop_ok = all(checks.values())
-                if (target_type == "BUY_SETUP" and sop_ok) or (
-                    target_type == "PASS_SETUP" and not sop_ok
-                ):
-                    fallback_candidates.append((ticker, df, idx, window.copy(), checks))
-                    if len(fallback_candidates) >= 100:
+                if matches(checks):
+                    fallback.append((ticker, df, idx, window.copy(), checks))
+                    if len(fallback) >= 100:
                         break
-            if fallback_candidates:
+            if fallback:
                 break
-        if fallback_candidates:
-            candidate = random.choice(fallback_candidates)
-
-    # No sample of the requested class exists. Keep the target honest and let
-    # the existing empty-state UI report that a question is unavailable.
+        if fallback:
+            candidate = random.choice(fallback)
+    if candidate is None:
+        # Reclassify only if the requested class is absent from available data.
+        target_type = "PASS_SETUP"
+        for ticker in tickers:
+            df = eligible[ticker]
+            for idx in range(WINDOW_SIZE - 1, len(df) - 15):
+                window = df.iloc[idx - WINDOW_SIZE + 1:idx + 1].copy()
+                checks = _decision_checks(window)
+                if not all(checks["buy"].values()) and not all(checks["short"].values()):
+                    candidate = (ticker, df, idx, window, checks)
+                    break
+            if candidate is not None:
+                break
     if candidate is None:
         return None
 
     ticker, df, idx, window, checks = candidate
-
     return {
-        "ticker": ticker,
-        "df": window.reset_index(),
+        "ticker": ticker, "df": window.reset_index(),
         "future": df.iloc[idx + 1:idx + 16].copy(),
-        "checks": checks,
+        "checks": checks, "target_type": target_type,
         "date": str(df.index[idx])[:10],
-        "target_type": target_type,
     }
 
 
-def settle_long(decision):
-    """Simulate a long order and scan future bars in chronological order."""
+def _settle_direction(decision, direction):
+    """Simulate long or short OHLC exits; stop wins same-bar ambiguity."""
     current = decision["df"].iloc[-1]
+    future = decision["future"]
+    if direction == "short":
+        entry = float(current["Low"])
+        stop = float(current["High"]) * 1.003
+        risk = stop - entry
+        target = entry - 2.0 * risk
+        details = {"entry": entry, "stop": stop, "target": target}
+        if future.empty or risk <= 0 or target <= 0:
+            return {**details, "r": 0.0, "label": "0.0 R (無有效後續區間)"}
+        first = future.iloc[0]
+        if float(first["Low"]) > entry and float(first["High"]) > float(current["High"]):
+            return {**details, "r": 0.0, "label": "0.0 R (未觸發取消)"}
+        for _, bar in future.iterrows():
+            if float(bar["High"]) >= stop:
+                return {**details, "r": -1.0, "label": "-1.0 R (觸發停損)"}
+            if float(bar["Low"]) <= target:
+                return {**details, "r": 2.0, "label": "+2.0 R (停利達標)"}
+        final_r = (entry - float(future.iloc[-1]["Close"])) / risk
+        return {**details, "r": final_r, "label": f"{final_r:+.2f} R (15 棒浮動結算)"}
+
     entry = float(current["High"])
     stop = float(current["Low"]) * 0.997
     risk = entry - stop
     target = entry + 2.0 * risk
-    future = decision["future"]
     details = {"entry": entry, "stop": stop, "target": target}
     if future.empty or risk <= 0:
         return {**details, "r": 0.0, "label": "0.0 R (無後續資料)"}
     first = future.iloc[0]
-    signal_low = float(current["Low"])
-    if float(first["High"]) < entry and float(first["Low"]) < signal_low:
+    if float(first["High"]) < entry and float(first["Low"]) < float(current["Low"]):
         return {**details, "r": 0.0, "label": "0.0 R (未觸發取消)"}
     for _, bar in future.iterrows():
-        # Daily OHLC cannot reveal intraday order when both levels are touched.
-        # Use the conservative stop-first convention for same-bar ambiguity.
-        hit_stop = float(bar["Low"]) <= stop
-        hit_target = float(bar["High"]) >= target
-        if hit_stop:
+        if float(bar["Low"]) <= stop:
             return {**details, "r": -1.0, "label": "-1.0 R (觸發停損)"}
-        if hit_target:
+        if float(bar["High"]) >= target:
             return {**details, "r": 2.0, "label": "+2.0 R (停利達標)"}
     final_r = (float(future.iloc[-1]["Close"]) - entry) / risk
     return {**details, "r": final_r, "label": f"{final_r:+.2f} R (15 棒浮動結算)"}
 
 
+def settle_long(decision):
+    """Backward-compatible long settlement entry point."""
+    return _settle_direction(decision, "buy")
+
+
+def settle_short(decision):
+    """Short settlement entry point."""
+    return _settle_direction(decision, "short")
+
+
 def _decision_feedback(decision, action):
     checks = decision["checks"]
-    sop_ok = all(checks.values())
-    buy = action == "buy"
-    score = 100 if buy == sop_ok else 0
-    if buy and sop_ok:
-        message = "符合 SOP；即使停損，虧損仍是正常成本，請維持正期望值。"
-    elif buy:
-        message = "破壞紀律，僥倖獲利是長期毒藥。"
-    elif sop_ok:
-        message = "❌ 錯失 A+ 標準機會！此處各項條件均完美符合 SOP，市場具備 1:2 正期望值，缺乏勇氣依規則開槍是交易者的嚴重失職！"
+    buy_ok = all(checks["buy"].values())
+    short_ok = all(checks["short"].values())
+    passed = {"buy": buy_ok, "short": short_ok, "pass": not buy_ok and not short_ok}
+    valid = passed[action]
+    score = 100 if valid else 0
+    if action == "buy":
+        message = ("多頭 SOP 完整通過；虧損仍是依規則承擔的正常成本。" if valid
+                   else "違規做多：趨勢、位置或型態未完整符合 SOP，請避免硬做。")
+        result = settle_long(decision) if valid else {"r": 0.0, "label": "違規模擬 (未計市場 R)", "entry": None, "stop": None, "target": None}
+    elif action == "short":
+        message = ("空頭 SOP 完整通過；虧損仍是依規則承擔的正常成本。" if valid
+                   else "違規做空：不可在底部追空，趨勢、反彈阻力或型態未完整符合 SOP。")
+        result = settle_short(decision) if valid else {"r": 0.0, "label": "違規模擬 (未計市場 R)", "entry": None, "stop": None, "target": None}
+    elif valid:
+        message = "自律觀望符合紀律：目前沒有完整通過的做多或做空機會。"
+        result = {"r": 0.0, "label": "未進場 (觀望)", "entry": None, "stop": None, "target": None}
     else:
-        message = "自律避險，觀望符合交易紀律。"
-    result = settle_long(decision) if buy else {
-        "r": 0.0, "label": "未進場 (觀望)",
-        "entry": None, "stop": None, "target": None,
-    }
-    return {"score": score, "message": message, "result": result}
+        missed = "做多" if buy_ok else "做空"
+        message = f"❌ 錯失完整的{missed} SOP 機會！各項條件均已通過，應依規則執行。"
+        result = {"r": 0.0, "label": f"錯失{missed}機會 (未進場)", "entry": None, "stop": None, "target": None}
+    return {"score": score, "message": message, "result": result, "action": action}
 
 
 def _render_pattern_tab():
@@ -678,67 +778,47 @@ def _render_decision_tab():
             marker="Decision Bar ⬆",
         )
     with right:
-        st.subheader("⚡ 做多 vs 觀望")
+        st.subheader("⚡ 做多 / 做空 / 觀望")
         if st.session_state.decision_feedback is None:
-            buy_col, pass_col = st.columns(2)
-            if buy_col.button("🟢 進場做多 (Buy)", key="decision_buy", use_container_width=True):
-                feedback = _decision_feedback(decision, "buy")
-                st.session_state.decision_feedback = feedback
-                st.session_state.decision_total += 1
-                st.session_state.decision_r += feedback["result"]["r"]
-                st.session_state.decision_perfect += int(feedback["score"] == 100)
-                st.rerun()
-            if pass_col.button("⚪ 觀望略過 (Pass)", key="decision_pass", use_container_width=True):
-                feedback = _decision_feedback(decision, "pass")
-                st.session_state.decision_feedback = feedback
-                st.session_state.decision_total += 1
-                st.session_state.decision_perfect += int(feedback["score"] == 100)
-                st.rerun()
+            buy_col, short_col, pass_col = st.columns(3)
+            actions = (
+                (buy_col, "🟢 進場做多 (Buy)", "buy", "decision_buy"),
+                (short_col, "🔴 進場做空 (Short)", "short", "decision_short"),
+                (pass_col, "⚪ 觀望略過 (Pass)", "pass", "decision_pass"),
+            )
+            for column, label, action, key in actions:
+                if column.button(label, key=key, use_container_width=True):
+                    feedback = _decision_feedback(decision, action)
+                    st.session_state.decision_feedback = feedback
+                    st.session_state.decision_total += 1
+                    st.session_state.decision_r += feedback["result"]["r"]
+                    st.session_state.decision_perfect += int(feedback["score"] == 100)
+                    st.rerun()
         else:
             feedback = st.session_state.decision_feedback
             message = f"決策評分：{feedback['score']} 分\n\n{feedback['message']}"
-            if feedback["score"] == 100:
-                st.success(message)
-            else:
-                st.error(message)
+            (st.success if feedback["score"] == 100 else st.error)(message)
             result = feedback["result"]
             st.metric("市場結果", result["label"])
             st.markdown("**SOP 檢核明細**")
-            labels = {
-                "trend": "趨勢方向", "pullback": "回踩位置",
-                "signal": "訊號棒辨識", "risk": "風控設定",
-            }
             current = decision["df"].iloc[-1]
-            close_ema20_sign = (
-                ">" if current["Close"] > current["EMA20"] else
-                "<" if current["Close"] < current["EMA20"] else "="
+            checks = decision["checks"]
+            pattern = checks["pattern"] or "普通 K 棒 (無反轉特徵)"
+            st.write(f"訊號棒：{pattern}；型態屬性：{checks['pattern_class']}")
+            prior_ema20 = float(decision["df"].iloc[-6]["EMA20"])
+            trend_conditions = (
+                ("多頭趨勢", checks["buy"]["trend"], f"Close {current['Close']:.2f} > EMA20 {current['EMA20']:.2f} > EMA50 {current['EMA50']:.2f}，EMA20 五日前 {prior_ema20:.2f}"),
+                ("空頭趨勢", checks["short"]["trend"], f"Close {current['Close']:.2f} < EMA20 {current['EMA20']:.2f} < EMA50 {current['EMA50']:.2f}，EMA20 五日前 {prior_ema20:.2f}"),
             )
-            ema20_ema50_sign = (
-                ">" if current["EMA20"] > current["EMA50"] else
-                "<" if current["EMA20"] < current["EMA50"] else "="
-            )
-            trend_text = (
-                f"Close {current['Close']:.2f} {close_ema20_sign} EMA20 {current['EMA20']:.2f} "
-                f"{ema20_ema50_sign} EMA50 {current['EMA50']:.2f}"
-                f"（需滿足 Close > EMA20 > EMA50）；EMA20 五日前 "
-                f"{decision['df'].iloc[-6]['EMA20']:.2f}"
-            )
-            distance = abs(float(current["Low"]) - float(current["EMA20"])) / float(current["EMA20"]) * 100 if current["EMA20"] else float("inf")
-            signal_name, signal_reason = _decision_signal_explanation(decision["df"])
-            details = {
-                "trend": trend_text,
-                "pullback": f"Low 到 EMA20 距離 {distance:.2f}%；收盤偏離 {float(current['Close']) / float(current['EMA20']) - 1:.2%}" if current["EMA20"] else "EMA20 無效",
-                "signal": f"最後一棒判定：{signal_name}",
-                "risk": f"預設進場 {float(current['High']):.2f}；停損 {float(current['Low']) * 0.997:.2f}；停利 {float(current['High']) + 2 * (float(current['High']) - float(current['Low']) * 0.997):.2f}（1:2）",
-            }
-            for key, label in labels.items():
-                passed = decision["checks"][key]
-                st.write(f"{'✅' if passed else '❌'} {label}：{'通過' if passed else '未通過'}；{details[key]}")
-                if key == "signal" and not passed:
-                    st.warning(signal_reason)
-            st.info("做多進場僅認可【鎚子線 (Pin Bar)】或【看漲吞噬 (Bullish Engulfing)】。")
+            for label, ok, detail in trend_conditions:
+                st.write(f"{'✅' if ok else '❌'} {label}：{detail}")
+            st.write(f"{'✅' if checks['buy']['location'] else '❌'} 做多位置：Low {float(current['Low']):.2f} 回踩 EMA20 {float(current['EMA20']):.2f}，收盤距 EMA20 {float(current['Close']) / float(current['EMA20']) - 1:.2%}" if current["EMA20"] else "❌ 做多位置：EMA20 無效")
+            st.write(f"{'✅' if checks['short']['location'] else '❌'} 做空位置：High {float(current['High']):.2f} 測試 EMA20/EMA50 阻力；收盤 {float(current['Close']):.2f}")
+            st.write(f"{'✅' if checks['buy']['signal'] else '❌'} 做多訊號：型態分類為 {checks['pattern_class']}；需偏多型態")
+            st.write(f"{'✅' if checks['short']['signal'] else '❌'} 做空訊號：型態分類為 {checks['pattern_class']}；需偏空型態")
+            st.write(f"{'✅' if checks['buy']['risk'] else '❌'} 風控設定：有效區間 {float(current['Low']):.2f}–{float(current['High']):.2f}；做多停損 {float(current['Low']) * 0.997:.2f}、做空停損 {float(current['High']) * 1.003:.2f}")
             if result["entry"] is not None:
-                st.caption(f"進場 {result['entry']:.2f} | 停損 {result['stop']:.2f} | 停利 {result['target']:.2f}")
+                st.caption(f"進場 {result['entry']:.2f} | 停損 {result['stop']:.2f} | 停利 {result['target']:.2f}（1:2）")
             if st.button("下一局決策 ➔", key="decision_next", use_container_width=True):
                 st.session_state.decision_quiz = None
                 st.session_state.decision_feedback = None
